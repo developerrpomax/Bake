@@ -1,0 +1,753 @@
+--!strict
+-- ╔══════════════════════════════════════════════════╗
+-- ║       Bake or Die Hub  — v3  FINAL               ║
+-- ║  All bugs fixed • Player ESP • Bring Bodies fix  ║
+-- ╚══════════════════════════════════════════════════╝
+
+-- ─── Load Rayfield ────────────────────────────────────────────
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+local Window = Rayfield:CreateWindow({
+    Name     = "Bake or Die (revamped)",
+    LoadingTitle    = "Bake or Die Gui",
+    LoadingSubtitle = " Script Loaded Successfully",
+    ConfigurationSaving = {
+        Enabled    = true,
+        FolderName = "BakeOrDie",
+        FileName   = "BakeConfig",
+    },
+    Discord  = { Enabled = false, RememberJoins = true },
+    KeySystem = false,
+})
+
+-- ─── ZAP remote ───────────────────────────────────────────────
+local ZAP = require(game:GetService("ReplicatedStorage").Client.ClientRemotes)
+
+-- ─── Services ─────────────────────────────────────────────────
+local Players  = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
+local LP: Player = Players.LocalPlayer
+
+-- ─── ESP folder (CoreGui survives UI resets) ──────────────────
+local ESPFolder = Instance.new("Folder")
+ESPFolder.Name   = "BOD_ESP"
+ESPFolder.Parent = game.CoreGui
+
+-- ─── ESPConfig — single source of truth ───────────────────────
+local ESPConfig = {
+    PlayerESP     = false,   -- NEW
+    MonsterESP    = false,
+    ItemESP       = false,
+    ShowNames     = true,
+    ShowDistance  = true,
+    ShowHighlight = true,
+}
+
+-- ─── Global state (all initialised so loops never read nil) ───
+_G.KillAuraEnabled = false
+_G.AuraDistance    = 25
+_G.WeaponSlot      = 2
+_G.WalkSpeed       = 16
+_G.JumpHeight      = 7.2    -- Roblox default; UseJumpPower=false required
+_G.InfJump         = false
+_G.FullBright      = false
+_G.Noclip          = false
+
+-- ─── Helpers ──────────────────────────────────────────────────
+local function getChar(): Model?
+    return LP.Character
+end
+
+local function getRoot(): BasePart?
+    local c = getChar()
+    return if c then c:FindFirstChild("HumanoidRootPart") :: BasePart? else nil
+end
+
+local function getHum(): Humanoid?
+    local c = getChar()
+    return if c then c:FindFirstChildOfClass("Humanoid") else nil
+end
+
+-- Jump fix: JumpPower is deprecated since Roblox 2023.
+-- Must set UseJumpPower=false then set JumpHeight.
+local function applyJump(hum: Humanoid, height: number): ()
+    pcall(function()
+        hum.UseJumpPower = false
+        hum.JumpHeight   = height
+    end)
+end
+
+-- Safe monster list (pcall in case folder is missing between waves)
+local function getMonsters(): {Model}
+    local ok, folder = pcall(function()
+        return workspace:FindFirstChild("Monsters")
+    end)
+    if not ok or not folder then return {} end
+    local list: {Model} = {}
+    for _, v: Instance in (folder :: Folder):GetChildren() do
+        if v:IsA("Model") then table.insert(list, v :: Model) end
+    end
+    return list
+end
+
+-- ─── BringModel: the correct way to move a Roblox Model ───────
+-- BUG FIX: old code set m.PrimaryPart.CFrame which:
+--   (a) errors if PrimaryPart is nil
+--   (b) only moves one part — physics drags the rest back
+-- Fix: m:PivotTo() moves the whole model keeping offsets intact.
+-- We repeat 5× rapidly to overcome physics fighting us.
+local function bringModel(m: Model, dest: CFrame): ()
+    for i = 1, 5 do
+        pcall(function()
+            -- PivotTo works whether or not PrimaryPart is set
+            m:PivotTo(dest + Vector3.new(0, 3, 0))
+        end)
+        task.wait(0.05)
+    end
+end
+
+-- ════════════════════════════════════════════════════════════
+--  TAB 1 — COMBAT
+-- ════════════════════════════════════════════════════════════
+local CombatTab = Window:CreateTab("Combat", 4483362458)
+CombatTab:CreateSection("Kill Aura")
+
+CombatTab:CreateToggle({
+    Name         = "Kill Aura",
+    CurrentValue = false,
+    Flag         = "KillAuraToggle",
+    Callback     = function(v: boolean) _G.KillAuraEnabled = v end,
+})
+
+CombatTab:CreateSlider({
+    Name         = "Kill Aura Distance",
+    Range        = {10, 250},
+    Increment    = 5,
+    Suffix       = " Studs",
+    CurrentValue = 25,
+    Flag         = "AuraDistance",
+    Callback     = function(v: number) _G.AuraDistance = v end,
+})
+
+CombatTab:CreateButton({
+    Name     = "Kill All Zombies",
+    Callback = function()
+        local root = getRoot()
+        if not root then return end
+        local slot: number = _G.WeaponSlot or 2
+        for _, monster: Model in getMonsters() do
+            if monster:FindFirstChild("HumanoidRootPart") then
+                pcall(function()
+                    ZAP.meleeAttack.fire({
+                        monsters   = {monster},
+                        civilians  = {},
+                        activeSlot = slot,
+                    })
+                end)
+                task.wait(0.08)
+            end
+        end
+    end,
+})
+
+-- ════════════════════════════════════════════════════════════
+--  TAB 2 — ITEMS
+-- ════════════════════════════════════════════════════════════
+local ItemsTab = Window:CreateTab("Items", 4483362458)
+ItemsTab:CreateSection("Item Management")
+
+-- BUG FIX: was m.PrimaryPart.CFrame = dest (broken, one-time move).
+-- Now uses bringModel() with PivotTo + 5-frame repeat.
+ItemsTab:CreateButton({
+    Name     = "Bring Bodies",
+    Callback = function()
+        local c = getChar()
+        if not c then return end
+        local root = getRoot()
+        if not root then return end
+        local dest: CFrame = root.CFrame
+
+        local ok, folder = pcall(function()
+            return workspace:FindFirstChild("Interactables")
+        end)
+        if not ok or not folder then
+            Rayfield:Notify({
+                Title    = "Bring Bodies",
+                Content  = "Interactables folder not found.",
+                Duration = 3, Image = 4483362458,
+            })
+            return
+        end
+
+        local count = 0
+        for _, v: Instance in (folder :: Folder):GetChildren() do
+            if v:IsA("Model") then
+                local m: Model = v :: Model
+                -- A "body" = has HumanoidRootPart AND no shop price tag
+                local hasHRP = m:FindFirstChild("HumanoidRootPart") ~= nil
+                local noTag  = m:FindFirstChild("ProductPriceTag") == nil
+                if hasHRP and noTag then
+                    bringModel(m, dest)
+                    count += 1
+                end
+            end
+        end
+
+        Rayfield:Notify({
+            Title    = "Bring Bodies",
+            Content  = "Brought " .. count .. " body/bodies!",
+            Duration = 3, Image = 4483362458,
+        })
+    end,
+})
+
+-- BUG FIX: same PivotTo fix applied here
+ItemsTab:CreateButton({
+    Name     = "Bring All Items",
+    Callback = function()
+        local c = getChar()
+        if not c then return end
+        local root = getRoot()
+        if not root then return end
+        local dest: CFrame = root.CFrame
+
+        local ok, folder = pcall(function()
+            return workspace:FindFirstChild("Interactables")
+        end)
+        if not ok or not folder then
+            Rayfield:Notify({
+                Title    = "Bring All Items",
+                Content  = "Interactables folder not found.",
+                Duration = 3, Image = 4483362458,
+            })
+            return
+        end
+
+        local count = 0
+        for _, v: Instance in (folder :: Folder):GetChildren() do
+            if v:IsA("Model") then
+                local m: Model = v :: Model
+                -- Exclude shop items (price tags)
+                if m:FindFirstChild("ProductPriceTag") == nil then
+                    bringModel(m, dest)
+                    count += 1
+                end
+            end
+        end
+
+        Rayfield:Notify({
+            Title    = "Bring All Items",
+            Content  = "Brought " .. count .. " item(s)!",
+            Duration = 3, Image = 4483362458,
+        })
+    end,
+})
+
+-- ════════════════════════════════════════════════════════════
+--  TAB 3 — PLAYER
+-- ════════════════════════════════════════════════════════════
+local PlayerTab = Window:CreateTab("Player", 4483362458)
+PlayerTab:CreateSection("Character Settings")
+
+PlayerTab:CreateSlider({
+    Name         = "Walk Speed",
+    Range        = {16, 200},
+    Increment    = 5,
+    Suffix       = " Speed",
+    CurrentValue = 16,
+    Flag         = "WalkSpeed",
+    Callback     = function(v: number)
+        _G.WalkSpeed = v
+        local hum = getHum()
+        if hum then hum.WalkSpeed = v end
+    end,
+})
+
+-- JUMP FIX: was JumpPower (deprecated, ignored by engine).
+-- Now uses JumpHeight + UseJumpPower=false.
+PlayerTab:CreateSlider({
+    Name         = "Jump Height",
+    Range        = {7, 100},
+    Increment    = 1,
+    Suffix       = " studs",
+    CurrentValue = 7,
+    Flag         = "JumpHeight",
+    Callback     = function(v: number)
+        _G.JumpHeight = v
+        local hum = getHum()
+        if hum then applyJump(hum, v) end
+    end,
+})
+
+PlayerTab:CreateDropdown({
+    Name          = "Weapon Slot",
+    Options       = {"1","2","3","4","5","6","7","8","9","10"},
+    CurrentOption = "2",
+    Flag          = "WeaponSlot",
+    Callback      = function(opt: string)
+        _G.WeaponSlot = tonumber(opt) or 2
+    end,
+})
+
+-- ════════════════════════════════════════════════════════════
+--  TAB 4 — MISC
+-- ════════════════════════════════════════════════════════════
+local MiscTab = Window:CreateTab("Misc", 4483362458)
+
+-- ── Infinite Yield ────────────────────────────────────────────
+MiscTab:CreateSection("Infinite Yield")
+
+MiscTab:CreateParagraph({
+    Title   = "What is Infinite Yield?",
+    Content = "Client-side admin command console by EdgeIY.\n"
+           .. "Type ; in chat to open the command bar.\n"
+           .. "Examples: ;fly  ;speed 50  ;noclip  ;tp [name]",
+})
+
+local IYLoaded: boolean = false
+
+MiscTab:CreateButton({
+    Name     = "Load Infinite Yield",
+    Callback = function()
+        if IYLoaded then
+            Rayfield:Notify({
+                Title    = "Infinite Yield",
+                Content  = "Already loaded! Type ; in chat.",
+                Duration = 3, Image = 4483362458,
+            })
+            return
+        end
+        local ok: boolean = pcall(function()
+            loadstring(game:HttpGet(
+                "https://raw.githubusercontent.com/EdgeIY/infiniteyield/master/source"
+            ))()
+        end)
+        IYLoaded = ok
+        Rayfield:Notify({
+            Title    = "Infinite Yield",
+            Content  = if ok
+                then "Loaded! Type ; in chat."
+                else "Failed to load. Check internet.",
+            Duration = 4, Image = 4483362458,
+        })
+    end,
+})
+
+-- ── Infinite Jump ─────────────────────────────────────────────
+MiscTab:CreateSection("Infinite Jump")
+
+MiscTab:CreateToggle({
+    Name         = "Infinite Jump",
+    CurrentValue = false,
+    Flag         = "InfJump",
+    Callback     = function(v: boolean) _G.InfJump = v end,
+})
+
+-- ── Full Bright ───────────────────────────────────────────────
+MiscTab:CreateSection("Full Bright")
+
+MiscTab:CreateToggle({
+    Name         = "Full Bright",
+    CurrentValue = false,
+    Flag         = "FullBright",
+    Callback     = function(v: boolean)
+        _G.FullBright = v
+        pcall(function()
+            Lighting.Brightness     = if v then 2    else 1
+            Lighting.GlobalShadows  = not v
+            Lighting.Ambient        = if v
+                then Color3.fromRGB(178, 178, 178)
+                else Color3.fromRGB(70, 70, 70)
+            Lighting.OutdoorAmbient = if v
+                then Color3.fromRGB(178, 178, 178)
+                else Color3.fromRGB(140, 140, 140)
+            Lighting.FogEnd         = if v then 100000 else 1000
+            Lighting.ClockTime      = if v then 14 else Lighting.ClockTime
+            for _, fx: Instance in Lighting:GetChildren() do
+                if fx:IsA("ColorCorrectionEffect")
+                    or fx:IsA("BlurEffect")
+                    or fx:IsA("SunRaysEffect")
+                    or fx:IsA("DepthOfFieldEffect") then
+                    (fx :: any).Enabled = not v
+                end
+            end
+        end)
+    end,
+})
+
+-- ── Noclip ────────────────────────────────────────────────────
+MiscTab:CreateSection("Noclip")
+
+MiscTab:CreateToggle({
+    Name         = "Noclip",
+    CurrentValue = false,
+    Flag         = "Noclip",
+    Callback     = function(v: boolean) _G.Noclip = v end,
+})
+
+-- ════════════════════════════════════════════════════════════
+--  TAB 5 — ESP
+-- ════════════════════════════════════════════════════════════
+local ESPTab = Window:CreateTab("ESP", 4483362458)
+ESPTab:CreateSection("ESP Types")
+
+-- Forward-declare so toggles can call UpdateESP immediately
+local UpdateESP: () -> ()
+local ClearESP:  () -> ()
+
+-- NEW: Player ESP toggle
+ESPTab:CreateToggle({
+    Name         = "Player ESP",
+    CurrentValue = false,
+    Flag         = "PlayerESP",
+    Callback     = function(v: boolean)
+        ESPConfig.PlayerESP = v
+        UpdateESP()
+    end,
+})
+
+ESPTab:CreateToggle({
+    Name         = "Monster ESP",
+    CurrentValue = false,
+    Flag         = "MonsterESP",
+    Callback     = function(v: boolean)
+        ESPConfig.MonsterESP = v
+        UpdateESP()
+    end,
+})
+
+ESPTab:CreateToggle({
+    Name         = "Item ESP",
+    CurrentValue = false,
+    Flag         = "ItemESP",
+    Callback     = function(v: boolean)
+        ESPConfig.ItemESP = v
+        UpdateESP()
+    end,
+})
+
+ESPTab:CreateSection("ESP Settings")
+
+ESPTab:CreateToggle({
+    Name         = "Show Names",
+    CurrentValue = true,
+    Flag         = "ShowNames",
+    Callback     = function(v: boolean)
+        ESPConfig.ShowNames = v
+        UpdateESP()
+    end,
+})
+
+ESPTab:CreateToggle({
+    Name         = "Show Distance",
+    CurrentValue = true,
+    Flag         = "ShowDistance",
+    Callback     = function(v: boolean)
+        ESPConfig.ShowDistance = v
+        UpdateESP()
+    end,
+})
+
+ESPTab:CreateToggle({
+    Name         = "Show Highlight",
+    CurrentValue = true,
+    Flag         = "ShowHighlight",
+    Callback     = function(v: boolean)
+        ESPConfig.ShowHighlight = v
+        UpdateESP()
+    end,
+})
+
+-- ─── ESP rendering ────────────────────────────────────────────
+local function CreateESP(
+    part: BasePart,
+    color: Color3,
+    label: string,
+    distance: number
+): ()
+    -- Billboard for name / distance text
+    if ESPConfig.ShowNames or ESPConfig.ShowDistance then
+        local bb: BillboardGui = Instance.new("BillboardGui")
+        bb.Name        = label .. "_BB"
+        bb.Adornee     = part
+        bb.Size        = UDim2.new(0, 200, 0, 50)
+        bb.StudsOffset = Vector3.new(0, 3, 0)
+        bb.AlwaysOnTop = true
+        bb.Parent      = ESPFolder
+
+        local lbl: TextLabel = Instance.new("TextLabel")
+        lbl.Size                   = UDim2.new(1, 0, 1, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.TextColor3             = color
+        lbl.TextSize               = 14
+        lbl.Font                   = Enum.Font.GothamBold
+        lbl.TextStrokeTransparency = 0
+        lbl.TextStrokeColor3       = Color3.new(0, 0, 0)
+        lbl.Text =
+            if ESPConfig.ShowNames and ESPConfig.ShowDistance
+                then label .. "\n" .. math.floor(distance) .. " studs"
+            elseif ESPConfig.ShowNames
+                then label
+            else math.floor(distance) .. " studs"
+        lbl.Parent = bb
+    end
+
+    -- Highlight box
+    if ESPConfig.ShowHighlight then
+        local hl: Highlight = Instance.new("Highlight")
+        hl.Name                = label .. "_HL"
+        hl.Adornee             = part
+        hl.FillColor           = color
+        hl.OutlineColor        = Color3.new(1, 1, 1)
+        hl.FillTransparency    = 0.3
+        hl.OutlineTransparency = 0
+        hl.DepthMode           = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.Parent              = ESPFolder
+    end
+end
+
+ClearESP = function(): ()
+    for _, child: Instance in ESPFolder:GetChildren() do
+        child:Destroy()
+    end
+end
+
+UpdateESP = function(): ()
+    ClearESP()
+
+    local root: BasePart? = getRoot()
+    if not root then return end
+
+    -- ── Player ESP (NEW) ──────────────────────────────────────
+    if ESPConfig.PlayerESP then
+        for _, plr: Player in Players:GetPlayers() do
+            if plr == LP then continue end          -- skip self
+            local char: Model? = plr.Character
+            if not char then continue end
+            local head: BasePart? =
+                char:FindFirstChild("Head") :: BasePart?
+                or char:FindFirstChild("HumanoidRootPart") :: BasePart?
+            if not head then continue end
+            local dist: number = (root.Position - head.Position).Magnitude
+            CreateESP(
+                head,
+                Color3.fromRGB(0, 180, 255),   -- blue for players
+                plr.Name,
+                dist
+            )
+        end
+    end
+
+    -- ── Monster ESP ───────────────────────────────────────────
+    if ESPConfig.MonsterESP then
+        for _, monster: Model in getMonsters() do
+            local target: BasePart? =
+                monster:FindFirstChild("HumanoidRootPart") :: BasePart?
+                or monster:FindFirstChild("Head") :: BasePart?
+                or monster.PrimaryPart
+            if not target then continue end
+            local dist: number = (root.Position - target.Position).Magnitude
+            CreateESP(target, Color3.fromRGB(255, 50, 50), monster.Name, dist)
+        end
+    end
+
+    -- ── Item / Body ESP ───────────────────────────────────────
+    if ESPConfig.ItemESP then
+        local ok, folder = pcall(function()
+            return workspace:FindFirstChild("Interactables")
+        end)
+        if ok and folder then
+            for _, item: Instance in (folder :: Folder):GetChildren() do
+                if not item:IsA("Model") then continue end
+                local m: Model = item :: Model
+                local isBody: boolean = m:FindFirstChild("HumanoidRootPart") ~= nil
+                local noTag:  boolean = m:FindFirstChild("ProductPriceTag") == nil
+                if not (isBody or noTag) then continue end
+                local target: BasePart? =
+                    m:FindFirstChild("HumanoidRootPart") :: BasePart?
+                    or m.PrimaryPart
+                if not target then continue end
+                local dist: number = (root.Position - target.Position).Magnitude
+                local espName: string  = if isBody then "Body: " .. m.Name else "Item: " .. m.Name
+                local espColor: Color3 = if isBody
+                    then Color3.fromRGB(255, 165, 0)
+                    else Color3.fromRGB(50, 255, 50)
+                CreateESP(target, espColor, espName, dist)
+            end
+        end
+    end
+end
+
+-- ════════════════════════════════════════════════════════════
+--  TAB 6 — INFO
+-- ════════════════════════════════════════════════════════════
+local InfoTab = Window:CreateTab("Info", 4483362458)
+InfoTab:CreateSection("Information")
+InfoTab:CreateParagraph({
+    Title   = "Bake or Die Hub v3",
+    Content = "COMBAT\n"
+           .. "• Kill Aura (up to 250 studs, all monsters in range)\n"
+           .. "• Kill All Zombies button\n\n"
+           .. "ITEMS\n"
+           .. "• Bring Bodies (fixed — uses PivotTo + repeat)\n"
+           .. "• Bring All Items (same fix)\n\n"
+           .. "PLAYER\n"
+           .. "• Walk Speed slider\n"
+           .. "• Jump Height slider (fixed from JumpPower)\n"
+           .. "• Weapon Slot dropdown\n\n"
+           .. "MISC\n"
+           .. "• Infinite Yield (;cmd console)\n"
+           .. "• Infinite Jump\n"
+           .. "• Full Bright\n"
+           .. "• Noclip\n\n"
+           .. "ESP\n"
+           .. "• Player ESP (blue)\n"
+           .. "• Monster ESP (red)\n"
+           .. "• Item / Body ESP (green/orange)\n"
+           .. "• Name, Distance, Highlight toggles",
+})
+
+-- ════════════════════════════════════════════════════════════
+--  BACKGROUND LOOPS
+-- ════════════════════════════════════════════════════════════
+
+-- ── Kill Aura ─────────────────────────────────────────────────
+-- BUG FIX: was task.wait() (every frame) — too fast, hammers server.
+-- Now waits 0.1s per cycle, still very responsive.
+-- BUG FIX: was `break` after first monster — now hits ALL in range.
+task.spawn(function()
+    while true do
+        task.wait(0.1)
+        if not _G.KillAuraEnabled then continue end
+
+        local root: BasePart? = getRoot()
+        if not root then continue end
+
+        local dist: number = _G.AuraDistance or 25
+        local slot: number = _G.WeaponSlot   or 2
+
+        -- Collect all monsters in range
+        local inRange: {Model} = {}
+        for _, m: Model in getMonsters() do
+            local hrp: BasePart? = m:FindFirstChild("HumanoidRootPart") :: BasePart?
+            if hrp and (root.Position - hrp.Position).Magnitude <= dist then
+                table.insert(inRange, m)
+            end
+        end
+
+        if #inRange == 0 then continue end
+
+        -- Try batch fire first (one call for all monsters)
+        local batchOk: boolean = pcall(function()
+            ZAP.meleeAttack.fire({
+                monsters   = inRange,
+                civilians  = {},
+                activeSlot = slot,
+            })
+        end)
+
+        -- If server rejected batch, fall back to one-by-one
+        if not batchOk then
+            for _, m: Model in inRange do
+                pcall(function()
+                    ZAP.meleeAttack.fire({
+                        monsters   = {m},
+                        civilians  = {},
+                        activeSlot = slot,
+                    })
+                end)
+            end
+        end
+    end
+end)
+
+-- ── Character stats ───────────────────────────────────────────
+-- Re-applies WalkSpeed + JumpHeight every second in case the
+-- game resets them (e.g. after a tool equip or respawn).
+task.spawn(function()
+    while true do
+        task.wait(1)
+        local hum: Humanoid? = getHum()
+        if not hum then continue end
+        if _G.WalkSpeed  then hum.WalkSpeed = _G.WalkSpeed  end
+        if _G.JumpHeight then applyJump(hum, _G.JumpHeight)  end
+    end
+end)
+
+-- ── Noclip ────────────────────────────────────────────────────
+task.spawn(function()
+    while true do
+        task.wait(0.1)
+        if not _G.Noclip then continue end
+        local c: Model? = getChar()
+        if not c then continue end
+        for _, p: Instance in c:GetDescendants() do
+            if p:IsA("BasePart") and (p :: BasePart).CanCollide then
+                (p :: BasePart).CanCollide = false
+            end
+        end
+    end
+end)
+
+-- ── ESP update ────────────────────────────────────────────────
+-- BUG FIX: condition now includes PlayerESP so it actually updates.
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        local anyESP: boolean =
+            ESPConfig.PlayerESP
+            or ESPConfig.MonsterESP
+            or ESPConfig.ItemESP
+        if anyESP then
+            UpdateESP()
+        else
+            ClearESP()
+        end
+    end
+end)
+
+-- ── Infinite Jump ─────────────────────────────────────────────
+-- Hooks into Humanoid.StateChanged. On Freefall (after a jump),
+-- switches back to Jumping state — works on PC and mobile.
+local function hookInfJump(char: Model): ()
+    local hum: Humanoid? = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+
+    hum.StateChanged:Connect(function(
+        _old: Enum.HumanoidStateType,
+        new: Enum.HumanoidStateType
+    ): ()
+        if not _G.InfJump then return end
+        if new == Enum.HumanoidStateType.Freefall then
+            task.wait(0.1)
+            -- Double-check still enabled after the wait
+            if _G.InfJump then
+                hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            end
+        end
+    end)
+end
+
+-- Hook current character
+local cur: Model? = getChar()
+if cur then hookInfJump(cur) end
+
+-- Re-hook + re-apply all settings on every respawn
+LP.CharacterAdded:Connect(function(newChar: Model): ()
+    task.wait(0.5)    -- wait for character to fully load
+    hookInfJump(newChar)
+    local hum: Humanoid? = newChar:FindFirstChildOfClass("Humanoid")
+    if hum then
+        if _G.WalkSpeed  then hum.WalkSpeed = _G.WalkSpeed end
+        if _G.JumpHeight then applyJump(hum, _G.JumpHeight) end
+    end
+end)
+
+-- ─── Ready notification ───────────────────────────────────────
+Rayfield:Notify({
+    Title    = "Bake or Die Hub v3",
+    Content  = "All features ready",
+    Duration = 5,
+    Image    = 4483362458,
+    Actions  = { Ignore = { Name = "Let's go!", Callback = function() end } },
+})
